@@ -46,8 +46,10 @@ async function githubJson(path, options = {}) {
 async function readJson(request) {
   const chunks = []
   let size = 0
-  for await (const chunk of request) chunks.push(chunk)
-  size += chunk.length
+  for await (const chunk of request) {
+    chunks.push(chunk)
+    size += chunk.length
+  }
   if (size > 50 * 1024 * 1024) throw new Error('Dosya 50 MB sınırını aşıyor')
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
