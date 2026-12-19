@@ -136,7 +136,7 @@ const server = http.createServer(async (request, response) => {
     return
   }
 
-  if (request.method === 'GET' && url.pathname.startsWith('/api/build/')) {
+  if (request.method === 'GET' && /^\/api\/build\/[^/]+$/.test(url.pathname)) {
     const jobId = url.pathname.split('/')[3]
     await pollJob(jobId)
     const job = jobs.get(jobId)
