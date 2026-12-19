@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import JSZip from 'jszip'
 import './App.css'
 
 const permissionOptions = [
@@ -9,6 +10,16 @@ const permissionOptions = [
   ['MICROPHONE', 'Mikrofon'],
   ['NOTIFICATIONS', 'Bildirimler'],
 ]
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
 
 function Icon({ name, size = 18 }) {
   const icons = {
@@ -28,12 +39,24 @@ function App() {
   const [activeTab, setActiveTab] = useState('Genel')
   const [dark, setDark] = useState(false)
   const [toast, setToast] = useState('')
-  const [progress, setProgress] = useState(0)
-  const [building, setBuilding] = useState(false)
   const [logo, setLogo] = useState(null)
   const [splash, setSplash] = useState(null)
   const [permissions, setPermissions] = useState(['INTERNET', 'NOTIFICATIONS'])
-  const [builds, setBuilds] = useState(() => Number(localStorage.getItem('applabs-builds') || 0))
+  const [builds] = useState(() => Number(localStorage.getItem('applabs-builds') || 0))
+  const [githubOwner, setGithubOwner] = useState(sessionStorage.getItem('applabs-owner') || 'turkdevprodoctions')
+  const [githubRepo, setGithubRepo] = useState(sessionStorage.getItem('applabs-repo') || 'applabs-buildapp')
+  const [githubToken, setGithubToken] = useState(sessionStorage.getItem('applabs-token') || '')
+  const [htmlFiles, setHtmlFiles] = useState([])
+  const [htmlSourceName, setHtmlSourceName] = useState('')
+  const [realBuildStatus, setRealBuildStatus] = useState('')
+  const [realBuildRun, setRealBuildRun] = useState(null)
+  const [artifactZipUrl, setArtifactZipUrl] = useState('')
+  const [realBuildProgress, setRealBuildProgress] = useState(0)
+  const [signing, setSigning] = useState({
+    keystorePassword: 'applabs2026',
+    keyAlias: 'applabs',
+    keyPassword: 'applabs2026',
+  })
   const [form, setForm] = useState({
     appName: 'AppLabs Pro',
     packageName: 'com.applabs.pro',
@@ -42,9 +65,13 @@ function App() {
   })
   const logoRef = useRef(null)
   const splashRef = useRef(null)
+  const htmlZipRef = useRef(null)
+  const htmlFolderRef = useRef(null)
 
   useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light' }, [dark])
-  useEffect(() => { localStorage.setItem('applabs-builds', String(builds)) }, [builds])
+  useEffect(() => { sessionStorage.setItem('applabs-owner', githubOwner) }, [githubOwner])
+  useEffect(() => { sessionStorage.setItem('applabs-repo', githubRepo) }, [githubRepo])
+  useEffect(() => { sessionStorage.setItem('applabs-token', githubToken) }, [githubToken])
 
   const update = (key, value) => setForm(current => ({ ...current, [key]: value }))
   const showToast = (message) => {
@@ -61,31 +88,184 @@ function App() {
   const togglePermission = (permission) => {
     setPermissions(current => current.includes(permission) ? current.filter(item => item !== permission) : [...current, permission])
   }
-  const startBuild = () => {
-    if (!form.appName.trim() || !/^([a-zA-Z][a-zA-Z0-9]*\.){2,}[a-zA-Z][a-zA-Z0-9]*$/.test(form.packageName)) {
-      showToast('Uygulama adı ve geçerli paket adı gerekli')
-      return
-    }
-    if (builds >= 3) {
-      showToast('Günlük 3 derleme hakkınız doldu')
-      return
-    }
-    setBuilding(true)
-    setProgress(8)
-    let value = 8
-    const timer = window.setInterval(() => {
-      value = Math.min(value + Math.floor(Math.random() * 12) + 7, 100)
-      setProgress(value)
-      if (value >= 100) {
-        window.clearInterval(timer)
-        setBuilds(current => current + 1)
-        window.setTimeout(() => setBuilding(false), 300)
-        showToast('APK derleme tamamlandı')
+  const handleHtmlZip = async (event) => {
+    const file = event.target.files?.[0]
+    if (!file) return
+    try {
+      const zip = await JSZip.loadAsync(await file.arrayBuffer())
+      if (!Object.keys(zip.files).includes('index.html')) {
+        showToast('ZIP içinde index.html bulunmalı')
+        return
       }
-    }, 650)
+      setHtmlFiles([file])
+      setHtmlSourceName(file.name)
+      showToast('HTML projesi hazır')
+    } catch {
+      showToast('Geçerli bir ZIP dosyası seçin')
+    }
   }
 
-  const tabs = ['Genel', 'Logo ve Açılış', 'İzinler', 'Gelişmiş']
+  const handleHtmlFolder = async (event) => {
+    const files = Array.from(event.target.files || [])
+    if (!files.length) return
+    const indexFile = files.find(file => file.webkitRelativePath.endsWith('/index.html') || file.name === 'index.html')
+    if (!indexFile) {
+      showToast('Klasörde index.html bulunmalı')
+      return
+    }
+    const zip = new JSZip()
+    files.forEach(file => {
+      const parts = file.webkitRelativePath.split('/')
+      parts.shift()
+      const relativePath = parts.join('/') || file.name
+      zip.file(relativePath, file)
+    })
+    setHtmlFiles([zip])
+    setHtmlSourceName(`${indexFile.webkitRelativePath.split('/')[0] || 'html-proje'} (klasör)`)
+    showToast('HTML klasörü hazır')
+  }
+
+  const githubHeaders = (token) => ({
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+  })
+
+  const startRealBuild = async () => {
+    if (!githubToken.trim()) {
+      showToast('GitHub Personal Access Token gerekli')
+      return
+    }
+    if (!htmlFiles.length) {
+      showToast('HTML ZIP veya klasörü seçin')
+      return
+    }
+    if (!/^([a-zA-Z][a-zA-Z0-9]*\.){2,}[a-zA-Z][a-zA-Z0-9]*$/.test(form.packageName)) {
+      showToast('Geçerli Android paket adı gerekli')
+      return
+    }
+    setRealBuildStatus('Kaynak dosyalar GitHub’a yükleniyor...')
+    setRealBuildProgress(8)
+    try {
+      const owner = githubOwner.trim()
+      const repo = githubRepo.trim()
+      let zipBuffer
+      if (htmlFiles[0] instanceof JSZip) {
+        zipBuffer = await htmlFiles[0].generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+      } else {
+        zipBuffer = await htmlFiles[0].arrayBuffer()
+      }
+      const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const sourceBase64 = arrayBufferToBase64(zipBuffer)
+      const contentUrl = `https://api.github.com/repos/${owner}/${repo}/contents/build-inputs/${requestId}/source.zip`
+      const upload = await fetch(contentUrl, {
+        method: 'PUT',
+        headers: { ...githubHeaders(githubToken), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: `Upload AppLabs build source ${requestId}`,
+          content: sourceBase64,
+        }),
+      })
+      if (!upload.ok) {
+        const error = await upload.json().catch(() => ({}))
+        throw new Error(error.message || 'Kaynak ZIP yüklenemedi')
+      }
+      setRealBuildProgress(28)
+      setRealBuildStatus('GitHub Actions derleme işi başlatılıyor...')
+      const dispatchStartedAt = Date.now()
+      const dispatch = await fetch(`https://api.github.com/repos/${owner}/${repo}/actions/workflows/build-apk.yml/dispatches`, {
+        method: 'POST',
+        headers: { ...githubHeaders(githubToken), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ref: 'main',
+          inputs: {
+            request_id: requestId,
+            app_name: form.appName,
+            package_name: form.packageName,
+            version_name: form.version,
+            version_code: form.versionCode,
+            keystore_password: signing.keystorePassword,
+            key_alias: signing.keyAlias,
+            key_password: signing.keyPassword,
+          },
+        }),
+      })
+      if (!dispatch.ok) {
+        const error = await dispatch.json().catch(() => ({}))
+        throw new Error(error.message || 'Workflow başlatılamadı')
+      }
+      setRealBuildProgress(42)
+      await pollRealBuild(owner, repo, requestId, dispatchStartedAt)
+    } catch (error) {
+      setRealBuildStatus('')
+      setRealBuildProgress(0)
+      showToast(error.message || 'Derleme başlatılamadı')
+    }
+  }
+
+  const pollRealBuild = async (owner, repo, requestId, dispatchStartedAt) => {
+    setRealBuildStatus('İmzalama ve APK derlemesi sürüyor...')
+    let run = null
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      await new Promise(resolve => window.setTimeout(resolve, 5000))
+      setRealBuildProgress(Math.min(42 + attempt * 0.6, 92))
+      const response = await fetch(
+        `https://api.github.com/repos/${owner}/${repo}/actions/workflows/build-apk.yml/runs?per_page=20`,
+        { headers: githubHeaders(githubToken) },
+      )
+      if (!response.ok) continue
+      const data = await response.json()
+      const candidate = data.workflow_runs?.find(item =>
+        new Date(item.created_at).getTime() >= dispatchStartedAt - 10000 &&
+        (item.status === 'in_progress' || item.status === 'queued' || item.status === 'completed')
+      )
+      if (candidate) {
+        run = candidate
+      }
+      if (run?.status === 'completed') break
+    }
+    if (!run) {
+      throw new Error('Derleme işi bulunamadı')
+    }
+    setRealBuildRun(run)
+    if (run.conclusion !== 'success') {
+      throw new Error(`Derleme başarısız: ${run.conclusion || run.status}`)
+    }
+    setRealBuildProgress(96)
+    setRealBuildStatus('Artefaktlar hazırlanıyor...')
+    const artifactResponse = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/actions/runs/${run.id}/artifacts?per_page=20`,
+      { headers: githubHeaders(githubToken) },
+    )
+    if (!artifactResponse.ok) throw new Error('Artefaktlar alınamadı')
+    const artifactData = await artifactResponse.json()
+    const artifact = artifactData.artifacts?.find(item => item.name.includes(requestId))
+    if (!artifact) throw new Error('APK artefaktı bulunamadı')
+    setArtifactZipUrl(`https://api.github.com/repos/${owner}/${repo}/actions/artifacts/${artifact.id}/zip`)
+    setRealBuildProgress(100)
+    setRealBuildStatus('APK, keystore ve SHA256 dosyaları hazır')
+  }
+
+  const downloadArtifact = async () => {
+    if (!artifactZipUrl) return
+    try {
+      const response = await fetch(artifactZipUrl, { headers: githubHeaders(githubToken) })
+      if (!response.ok) throw new Error('Dosya indirilemedi')
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = 'applabs-signed-build.zip'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+    } catch (error) {
+      showToast(error.message)
+    }
+  }
+
+  const tabs = ['Genel', 'Logo ve Açılış', 'İzinler', 'Gelişmiş', 'Gerçek Derleme']
 
   return (
     <div className="app-shell">
@@ -109,7 +289,7 @@ function App() {
           <div className="top-actions">
             <button className="icon-button" onClick={() => setDark(value => !value)} aria-label="Temayı değiştir"><Icon name="moon" /></button>
             <button className="outline-button" onClick={() => showToast('Taslak kaydedildi')}>Taslak Kaydet</button>
-            <button className="build-button" onClick={startBuild} disabled={building}>{building ? 'Derleniyor...' : 'APK Derle'}</button>
+            <button className="build-button" onClick={() => setActiveTab('Gerçek Derleme')}>APK Derle</button>
           </div>
         </header>
 
@@ -170,10 +350,67 @@ function App() {
               <div className="advanced-card"><div><strong>ProGuard</strong><span>Kodu küçült ve karmakarışık hale getir</span></div><span className="switch on"><i /></span></div>
             </div>
           )}
+
+          {activeTab === 'Gerçek Derleme' && (
+            <div className="permissions-panel real-build-panel">
+              <div className="section-heading">
+                <h2>Gerçek APK ve imza anahtarı</h2>
+                <p>GitHub Actions üzerinde Android Gradle, release imzası ve keystore üretir.</p>
+              </div>
+
+              <div className="real-build-grid">
+                <label>GitHub sahibi
+                  <input value={githubOwner} onChange={event => setGithubOwner(event.target.value)} />
+                </label>
+                <label>Depo adı
+                  <input value={githubRepo} onChange={event => setGithubRepo(event.target.value)} />
+                </label>
+              </div>
+              <label>Personal Access Token
+                <input type="password" value={githubToken} onChange={event => setGithubToken(event.target.value)} placeholder="repo + actions:write izni" />
+              </label>
+
+              <div className="html-source-actions">
+                <input ref={htmlZipRef} type="file" accept=".zip,application/zip" onChange={handleHtmlZip} hidden />
+                <input ref={htmlFolderRef} type="file" accept=".html,.css,.js,.json,.png,.jpg,.jpeg,.svg,.webp" multiple webkitdirectory="" onChange={handleHtmlFolder} hidden />
+                <button className="outline-button" onClick={() => htmlZipRef.current?.click()}>HTML ZIP Seç</button>
+                <button className="outline-button" onClick={() => htmlFolderRef.current?.click()}>HTML Klasörü Seç</button>
+                {htmlSourceName && <span className="source-name">{htmlSourceName}</span>}
+              </div>
+
+              <div className="real-build-grid signing-grid">
+                <label>Keystore parolası
+                  <input type="password" value={signing.keystorePassword} onChange={event => setSigning(current => ({ ...current, keystorePassword: event.target.value }))} />
+                </label>
+                <label>Anahtar adı
+                  <input value={signing.keyAlias} onChange={event => setSigning(current => ({ ...current, keyAlias: event.target.value }))} />
+                </label>
+                <label>Anahtar parolası
+                  <input type="password" value={signing.keyPassword} onChange={event => setSigning(current => ({ ...current, keyPassword: event.target.value }))} />
+                </label>
+              </div>
+
+              {realBuildStatus && (
+                <div className="real-build-status">
+                  <div className="progress-track"><span style={{ width: `${realBuildProgress}%` }} /></div>
+                  <strong>{realBuildStatus}</strong>
+                  {realBuildRun?.html_url && <a href={realBuildRun.html_url} target="_blank" rel="noreferrer">GitHub Actions logunu aç</a>}
+                </div>
+              )}
+              {artifactZipUrl && (
+                <button className="build-button download-build" onClick={downloadArtifact}>İmzalı APK, Keystore ve SHA256 İndir</button>
+              )}
+              {!artifactZipUrl && (
+                <button className="build-button" onClick={startRealBuild} disabled={Boolean(realBuildStatus && realBuildProgress > 0 && realBuildProgress < 100)}>
+                  Gerçek APK Derle ve İmzala
+                </button>
+              )}
+              <p className="security-note">Token yalnızca bu tarayıcı oturumunda tutulur ve GitHub'a gönderilen ZIP paketinin yanında repoda saklanmaz.</p>
+            </div>
+          )}
         </section>
       </main>
 
-      {building && <div className="build-toast"><div className="build-ring" style={{ '--progress': `${progress * 3.6}deg` }}><span>{progress}%</span></div><div><strong>APK hazırlanıyor</strong><span>Paketleniyor ve imzalanıyor...</span></div></div>}
       {toast && <div className="toast"><Icon name="check" size={16} />{toast}</div>}
     </div>
   )

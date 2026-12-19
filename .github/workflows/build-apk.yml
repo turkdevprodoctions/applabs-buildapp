@@ -1,0 +1,234 @@
+name: Build and Sign APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        required: true
+        type: string
+      app_name:
+        required: true
+        type: string
+        default: AppLabs
+      package_name:
+        required: true
+        type: string
+        default: com.applabs.app
+      version_name:
+        required: true
+        type: string
+        default: 1.0.0
+      version_code:
+        required: true
+        type: string
+        default: "1"
+      keystore_password:
+        required: true
+        type: string
+      key_alias:
+        required: true
+        type: string
+        default: applabs
+      key_password:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate source and inputs
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
+        run: |
+          test -f "build-inputs/$REQUEST_ID/source.zip"
+          python3 - <<'PY'
+          import os, re, zipfile
+          rid = os.environ["REQUEST_ID"]
+          package = os.environ["PACKAGE_NAME"]
+          app_name = os.environ["APP_NAME"]
+          if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*){2,}", package):
+              raise SystemExit("Invalid Android package name")
+          if not app_name.strip():
+              raise SystemExit("Application name is required")
+          source = f"build-inputs/{rid}/source.zip"
+          with zipfile.ZipFile(source) as archive:
+              names = archive.namelist()
+              if not any(name.endswith("index.html") for name in names):
+                  raise SystemExit("source.zip must contain index.html")
+              for name in names:
+                  normalized = name.replace("\\", "/")
+                  if normalized.startswith("/") or ".." in normalized.split("/"):
+                      raise SystemExit("Unsafe path in source.zip")
+          PY
+
+      - name: Prepare Android project
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          mkdir -p android/app/src/main/java/com/applabs/webview
+          mkdir -p android/app/src/main/assets
+          mkdir -p android/app/src/main/res/values
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26
+
+          python3 - <<'PY'
+          import os, zipfile
+          rid = os.environ["REQUEST_ID"]
+          source = f"build-inputs/{rid}/source.zip"
+          with zipfile.ZipFile(source) as archive:
+              archive.extractall("android/app/src/main/assets")
+          PY
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AppLabsAPK"
+          include ':app'
+          EOF
+
+          cat > android/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > android/app/build.gradle <<EOF
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace '${PACKAGE_NAME}'
+              compileSdk 35
+              defaultConfig {
+                  applicationId '${PACKAGE_NAME}'
+                  minSdk 24
+                  targetSdk 35
+                  versionCode ${VERSION_CODE}
+                  versionName '${VERSION_NAME}'
+                  resValue 'string', 'app_name', '${APP_NAME}'
+              }
+              signingConfigs {
+                  release {
+                      storeFile file('../app-release.jks')
+                      storePassword System.getenv('KEYSTORE_PASSWORD')
+                      keyAlias System.getenv('KEY_ALIAS')
+                      keyPassword System.getenv('KEY_PASSWORD')
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled true
+                      shrinkResources true
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+          }
+          dependencies {}
+          EOF
+
+          cat > android/app/proguard-rules.pro <<'EOF'
+          -keep class android.webkit.** { *; }
+          EOF
+
+          cat > android/app/src/main/AndroidManifest.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name="com.applabs.webview.MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > android/app/src/main/java/com/applabs/webview/MainActivity.java <<'EOF'
+          package com.applabs.webview;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  WebView webView = new WebView(this);
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
+                  webView.setWebViewClient(new WebViewClient());
+                  setContentView(webView);
+                  webView.loadUrl("file:///android_asset/index.html");
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Create signing key and build signed APK
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ inputs.keystore_password }}
+          KEY_ALIAS: ${{ inputs.key_alias }}
+          KEY_PASSWORD: ${{ inputs.key_password }}
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          gradle wrapper --gradle-version 8.10.2 --distribution-type bin
+          keytool -genkeypair -v \
+            -keystore app-release.jks \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -alias "$KEY_ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=$APP_NAME, OU=AppLabs, O=AppLabs, L=Istanbul, C=TR"
+          ./gradlew assembleRelease
+          mkdir -p ../release
+          cp app/build/outputs/apk/release/app-release.apk "../release/${APP_NAME// /-}-v${VERSION_NAME}.apk"
+          cp app-release.jks "../release/app-release.jks"
+          sha256sum "../release"/* > ../release/SHA256SUMS.txt
+
+      - name: Upload signed APK and key
+        uses: actions/upload-artifact@v4
+        with:
+          name: applabs-signed-build-${{ inputs.request_id }}
+          path: release/
+          if-no-files-found: error
