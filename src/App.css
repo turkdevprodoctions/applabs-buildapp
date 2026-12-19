@@ -337,6 +337,17 @@ button { cursor: pointer; }
 .download-build { margin-right: 8px; }
 .security-note { margin: 14px 0 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
 
+.paste-label { margin-top: 14px; }
+.html-paste {
+  min-height: 170px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 11px 12px !important;
+}
+.paste-build { margin: 8px 0 2px; }
+
 .build-toast {
   position: fixed;
   right: 28px;

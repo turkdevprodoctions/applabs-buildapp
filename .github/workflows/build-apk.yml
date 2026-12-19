@@ -87,8 +87,31 @@ jobs:
           import os, zipfile
           rid = os.environ["REQUEST_ID"]
           source = f"build-inputs/{rid}/source.zip"
+          extract_dir = "android/app/src/main/assets"
           with zipfile.ZipFile(source) as archive:
-              archive.extractall("android/app/src/main/assets")
+              archive.extractall("_source")
+          index = None
+          for root, dirs, files in os.walk("_source"):
+              if "index.html" in files:
+                  candidate = os.path.join(root, "index.html")
+                  if index is None or candidate.count(os.sep) < index.count(os.sep):
+                      index = candidate
+          if index is None:
+              raise SystemExit("source.zip must contain index.html")
+          import shutil
+          shutil.rmtree("_source", ignore_errors=True)
+          os.makedirs("_source", exist_ok=True)
+          with zipfile.ZipFile(source) as archive:
+              archive.extractall("_source")
+          root = os.path.dirname(index)
+          os.makedirs(extract_dir, exist_ok=True)
+          for item in os.listdir(root):
+              src = os.path.join(root, item)
+              dst = os.path.join(extract_dir, item)
+              if os.path.isdir(src):
+                  shutil.copytree(src, dst, dirs_exist_ok=True)
+              else:
+                  shutil.copy2(src, dst)
           PY
 
           cat > android/settings.gradle <<'EOF'
@@ -220,7 +243,15 @@ jobs:
             -keysize 2048 \
             -validity 10000 \
             -dname "CN=$APP_NAME, OU=AppLabs, O=AppLabs, L=Istanbul, C=TR"
-          ./gradlew assembleRelease
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --stacktrace; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 25
+          done
           mkdir -p ../release
           cp app/build/outputs/apk/release/app-release.apk "../release/${APP_NAME// /-}-v${VERSION_NAME}.apk"
           cp app-release.jks "../release/app-release.jks"

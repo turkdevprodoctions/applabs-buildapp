@@ -45,6 +45,7 @@ function App() {
   const [builds] = useState(() => Number(localStorage.getItem('applabs-builds') || 0))
   const [htmlFiles, setHtmlFiles] = useState([])
   const [htmlSourceName, setHtmlSourceName] = useState('')
+  const [htmlPaste, setHtmlPaste] = useState('')
   const [realBuildStatus, setRealBuildStatus] = useState('')
   const [realBuildRun, setRealBuildRun] = useState(null)
   const [artifactZipUrl, setArtifactZipUrl] = useState('')
@@ -82,7 +83,10 @@ function App() {
     if (!file) return
     try {
       const zip = await JSZip.loadAsync(await file.arrayBuffer())
-      if (!Object.keys(zip.files).includes('index.html')) {
+      const hasIndex = Object.keys(zip.files).some(name =>
+        name === 'index.html' || name.endsWith('/index.html')
+      )
+      if (!hasIndex) {
         showToast('ZIP içinde index.html bulunmalı')
         return
       }
@@ -114,7 +118,23 @@ function App() {
     await startRealBuild([zip])
   }
 
-  const buildApiUrl = import.meta.env.VITE_BUILD_API_URL || 'https://445a2d70-468c-4d9b-93f4-2298e07fd605--4175.westus.adcproxy.io'
+  const buildApiUrl = import.meta.env.VITE_BUILD_API_URL || (
+    window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      ? window.location.origin
+      : 'https://445a2d70-468c-4d9b-93f4-2298e07fd605--4175.westus.adcproxy.io'
+  )
+
+  const handleHtmlPaste = async () => {
+    if (!htmlPaste.trim()) {
+      showToast('HTML kodunu yapıştırın')
+      return
+    }
+    const zip = new JSZip()
+    zip.file('index.html', htmlPaste)
+    setHtmlFiles([zip])
+    setHtmlSourceName('Yapıştırılan HTML')
+    await startRealBuild([zip])
+  }
 
   const startRealBuild = async (sourceFiles = htmlFiles) => {
     if (!sourceFiles.length) return
@@ -275,6 +295,16 @@ function App() {
                 <button className="outline-button" onClick={() => htmlFolderRef.current?.click()}>HTML Klasörü Seç</button>
                 {htmlSourceName && <span className="source-name">{htmlSourceName}</span>}
               </div>
+
+              <label className="paste-label">HTML kodunu yapıştır
+                <textarea
+                  className="html-paste"
+                  value={htmlPaste}
+                  onChange={event => setHtmlPaste(event.target.value)}
+                  placeholder={'<!DOCTYPE html>\n<html>\n  <body>Merhaba</body>\n</html>'}
+                />
+              </label>
+              <button className="outline-button paste-build" onClick={handleHtmlPaste}>HTML'den APK Derle</button>
 
               {realBuildStatus && (
                 <div className="real-build-status">

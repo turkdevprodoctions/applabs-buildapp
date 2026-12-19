@@ -1,5 +1,7 @@
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 
 const owner = process.env.GITHUB_OWNER || 'turkdevprodoctions'
 const repo = process.env.GITHUB_REPO || 'applabs-buildapp'
@@ -43,7 +45,10 @@ async function githubJson(path, options = {}) {
 
 async function readJson(request) {
   const chunks = []
+  let size = 0
   for await (const chunk of request) chunks.push(chunk)
+  size += chunk.length
+  if (size > 50 * 1024 * 1024) throw new Error('Dosya 50 MB sınırını aşıyor')
   return JSON.parse(Buffer.concat(chunks).toString('utf8'))
 }
 
@@ -51,7 +56,7 @@ async function pollJob(jobId) {
   const job = jobs.get(jobId)
   if (!job || job.finished) return
   try {
-    const dispatchStartedAt = job.startedAt - 10000
+    const dispatchStartedAt = job.rerunStartedAt || job.startedAt - 10000
     const runs = await githubJson(`/repos/${owner}/${repo}/actions/workflows/build-apk.yml/runs?per_page=20`)
     const run = runs.workflow_runs?.find(item =>
       new Date(item.created_at).getTime() >= dispatchStartedAt
@@ -59,12 +64,20 @@ async function pollJob(jobId) {
     if (!run) return
     job.run = run
     if (run.status !== 'completed') return
-    job.finished = true
     job.success = run.conclusion === 'success'
-    if (!job.success) {
-      job.error = `Derleme başarısız: ${run.conclusion || run.status}`
+    if (!job.success && !job.rerunRequested) {
+      job.rerunRequested = true
+      job.rerunStartedAt = Date.now()
+      await githubJson(`/repos/${owner}/${repo}/actions/runs/${run.id}/rerun-failed-jobs`, { method: 'POST' })
+      job.error = 'İlk derleme başarısız oldu, AppLabs otomatik olarak yeniden deniyor'
       return
     }
+    if (!job.success) {
+      job.finished = true
+      job.error = `Derleme iki denemeden sonra başarısız oldu: ${run.conclusion || run.status}`
+      return
+    }
+    job.finished = true
     const artifacts = await githubJson(`/repos/${owner}/${repo}/actions/runs/${run.id}/artifacts?per_page=20`)
     const artifact = artifacts.artifacts?.find(item => item.name.includes(job.requestId))
     if (!artifact) {
@@ -176,6 +189,38 @@ const server = http.createServer(async (request, response) => {
       send(response, 500, JSON.stringify({ error: error.message }))
     }
     return
+  }
+
+  if (request.method === 'GET' || request.method === 'HEAD') {
+    const distDir = path.resolve(process.cwd(), 'dist')
+    let relativePath = decodeURIComponent(url.pathname)
+    if (relativePath === '/') relativePath = '/index.html'
+    relativePath = relativePath.replace(/^\/+/, '')
+    let filePath = path.resolve(distDir, relativePath)
+    if (!filePath.startsWith(distDir)) {
+      send(response, 403, 'Forbidden')
+      return
+    }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(distDir, 'index.html')
+    }
+    if (fs.existsSync(filePath)) {
+      const ext = path.extname(filePath).toLowerCase()
+      const types = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'text/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.ico': 'image/x-icon',
+      }
+      response.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' })
+      if (request.method === 'HEAD') response.end()
+      else fs.createReadStream(filePath).pipe(response)
+      return
+    }
   }
 
   send(response, 404, JSON.stringify({ error: 'Bulunamadı' }))
